@@ -1,8 +1,17 @@
-# AIR X Controller / Xbox 360 Compatibility Fix
+# AIR X Controller / Xbox 360 / DualShock 4 Compatibility Fix
 
 AirXPadFix is a standalone root daemon for the MANGMI AIR X running Android 14. It fixes the
 controller-order problem caused by the firmware's persistent, non-input-producing `Xbox Wireless
-Controller` and can optionally present the awake physical controls as a standard Xbox 360 controller.
+Controller`. It can present the awake physical controls as:
+
+- a **virtual DualShock 4** (`ds4` mode) — recognized by the official Sony PS Remote Play app;
+- a standard **Xbox 360 controller** (`xbox` mode) — works with Chiaki, PSPlay, and most games;
+- the original hardware identity with corrected player order (`classic` mode).
+
+This fork adds the `ds4` mode. It bridges the built-in controls to a real HID-level DualShock 4 using
+the kernel UHID interface, so the official PS Remote Play app accepts them without a Bluetooth
+pairing step or a modified app. See [Detailed Chinese guide](root-package/README.md) for the full
+background, key mapping, and troubleshooting notes.
 
 It is not an Android application or Magisk module. It does not modify the system partition. The
 persistent package, configuration, logs, and recovery data live in `Download/AirXPadFix`; only a
@@ -13,30 +22,61 @@ The implementation and identities documented below were verified on an AIR X:
 - physical controls: `AIR X Controller`, USB ID `4001:0428`;
 - firmware virtual controller: `Xbox Wireless Controller`, USB ID `2020:0112`;
 - generated Xbox proxy: `Microsoft X-Box 360 pad`, USB ID `045e:028e`;
-- Android key layout: `/system/usr/keylayout/Vendor_045e_Product_028e.kl`;
+- generated DS4 bridge: `Wireless Controller`, USB ID `054c:09cc` (plus Touchpad and Motion Sensors
+  evdev nodes, as a real DS4 would expose);
 - the generated controller receives Android `ControllerNumber: 1`, which is the first gamepad/player
   position.
 
 ## Operating modes
 
-The mode is selected in `/sdcard/Download/AirXPadFix/config.conf`.
+The mode is selected in `/sdcard/Download/AirXPadFix/config.conf` with the `mode` key
+(case-insensitive). Three values are supported.
 
-### Xbox 360 proxy mode (default)
+### DualShock 4 bridge mode (`mode=ds4`, default in this fork)
 
 ```ini
-xbox_proxy=true
+mode=ds4
 ```
 
 When the hardware controls are awake, the daemon:
 
 1. opens and exclusively grabs the physical AIR X event stream;
 2. saves recovery metadata and removes the original AIR X and firmware virtual nodes from Android;
-3. creates a `uinput` controller named `Microsoft X-Box 360 pad` with USB ID `045e:028e`;
-4. forwards the face buttons, shoulders, stick buttons, Start, Select, Guide, D-pad, sticks, and
-   triggers using the Linux Xbox 360 axis layout;
+3. creates a UHID device with the DualShock 4 USB identity `054c:09cc`; the kernel's `hid-sony`
+   driver binds to it and produces genuine `evdev` + `hidraw` nodes named `Wireless Controller`;
+4. translates the face buttons, shoulders, analog triggers, D-pad, sticks, Start/Select, and the Mode
+   key (mapped to PS) into DS4 USB input reports (report id `0x01`) and submits them via `UHID_INPUT2`;
 5. creates a small non-gamepad device named `AIR X Extra Keys` to preserve the AIR X Back key.
 
-The important axis translations are:
+Because this is a real HID device at the kernel level rather than a synthetic evdev node, the
+official Sony PS Remote Play app (verified on v9.5.0) recognizes it as a supported controller with no
+Bluetooth pairing and no app modification.
+
+Key mapping notes:
+
+| AIR X hardware | DS4 result | Notes |
+| --- | --- | --- |
+| A / B (BTN_SOUTH / BTN_EAST) | Cross / Circle | unchanged |
+| Top button (BTN_WEST) | Triangle | swapped for this unit's Xbox-style keycaps; see Chinese guide |
+| Left button (BTN_NORTH) | Square | swapped for the same reason |
+| L1 / R1 | L1 / R1 | shoulders |
+| ABS_BRAKE / ABS_GAS | L2 / R2 | normalized to 0–255 |
+| SELECT / START | Share / Options | |
+| MODE | PS | |
+| Left/right sticks, D-pad | unchanged | |
+
+`ds4` mode requires a kernel built with `CONFIG_UHID=y`, `CONFIG_HID_SONY=y`, and access to
+`/dev/uhid`. If UHID device creation fails, the daemon restores the stock input nodes and enters
+`stopped` instead of leaving the controller unusable.
+
+### Xbox 360 proxy mode (`mode=xbox`)
+
+```ini
+mode=xbox
+```
+
+The original behavior. The daemon creates a `uinput` controller named `Microsoft X-Box 360 pad` with
+USB ID `045e:028e` and forwards inputs using the Linux Xbox 360 axis layout:
 
 | AIR X hardware | Xbox proxy | Android result |
 | --- | --- | --- |
@@ -46,20 +86,22 @@ The important axis translations are:
 | `ABS_GAS` | `ABS_RZ` | Right trigger |
 | `ABS_HAT0X`, `ABS_HAT0Y` | unchanged | D-pad |
 
-When the physical controls sleep, the daemon destroys both generated devices and restores the
-firmware `Xbox Wireless Controller` as the first gamepad. When the controls wake again, it recreates
-the Xbox 360 proxy.
+The official PS Remote Play app does **not** accept this identity; use `ds4` for that app.
 
-### Controller-priority mode
+### Controller-priority mode (`mode=classic`)
 
 ```ini
-xbox_proxy=false
+mode=classic
 ```
 
 This retains the original fix without changing the hardware identity. While the controls are awake,
 the daemon hides the firmware virtual controller and cycles the unmodified `AIR X Controller` node so
 Android assigns it the first gamepad position. When the controls sleep, it restores the firmware
 virtual controller.
+
+When the physical controls sleep, all three modes destroy their generated devices and restore the
+firmware `Xbox Wireless Controller` as the first gamepad. When the controls wake again, the active
+mode is recreated.
 
 ## Configuration
 
@@ -76,18 +118,27 @@ The packaged configuration is:
 real_name=AIR X Controller
 virtual_name=Xbox Wireless Controller
 
-# true: Xbox 360 uinput proxy; false: original controller-priority mode.
+# Bridge mode (case-insensitive): xbox | ds4 | classic
+#   xbox    - Xbox 360 uinput proxy; works with Chiaki / PSPlay and most games.
+#   ds4     - Virtual DualShock 4 via UHID; recognized by official PS Remote Play.
+#   classic - Original node cycling only, no synthetic controller.
+mode=ds4
+
+# Legacy switch, used only when "mode" is absent. Keep true for backward compatibility.
 xbox_proxy=true
 proxy_name=Microsoft X-Box 360 pad
 preserve_back_key=true
 
-# Used in controller-priority mode.
+# Used in classic mode and during node hide/restore.
 cycle_real=true
 
 settle_ms=250
 poll_ms=500
 state_dir=/sdcard/Download/AirXPadFix/state
 ```
+
+If the `mode` key is absent, the daemon falls back to the legacy behavior: `xbox_proxy=true` selects
+`xbox`, otherwise `classic`. An unrecognized `mode` value logs a warning and falls back to `xbox`.
 
 After changing any setting, run the top-level `AirXPadFix-restart.sh` through the AIR X root-script
 facility. Running `AirXPadFix-start.sh` is not enough when the daemon is already active because start
@@ -98,21 +149,27 @@ at the known location.
 
 ## Build
 
-Install these Windows development tools:
+Windows:
 
-- Android SDK Platform Tools, for `adb`;
-- a side-by-side Android NDK from Android Studio's SDK Manager.
-
-The PowerShell build script selects the newest installed NDK and invokes its ARM64 Clang compiler
-directly. Gradle, an Android SDK platform, CMake, and Ninja are not required for this build.
-
-From the project directory, run:
+- Install Android SDK Platform Tools (for `adb`) and a side-by-side Android NDK from Android Studio's
+  SDK Manager.
+- The PowerShell build script selects the newest installed NDK and invokes its ARM64 Clang compiler
+  directly. Gradle, an Android SDK platform, CMake, and Ninja are not required.
 
 ```powershell
 .\build-root-package.ps1
 ```
 
-The output is:
+macOS / Linux:
+
+- Install Android SDK Platform Tools and an Android NDK, then set `ANDROID_NDK_HOME` or pass the NDK
+  path as the first argument.
+
+```sh
+./build-root-package-mac.sh [NDK_ROOT]
+```
+
+Both produce:
 
 ```text
 build/AirXPadFix-root-arm64-v8a.zip
@@ -190,13 +247,14 @@ nodes, and recent log entries. The persistent files are:
 
 Expected modes are:
 
+- `ds4`: the awake controls are bridged to the virtual DualShock 4;
 - `proxy`: the awake controls are being forwarded through the Xbox 360 proxy;
 - `real`: controller-priority mode has activated the physical AIR X controller;
 - `virtual`: the physical controls are asleep and the firmware virtual controller is active;
 - `stopped`: the daemon restored stock behavior and exited.
 
-In `proxy` mode, `real-node.state` and `virtual-node.state` are expected. They contain the metadata
-needed to recreate the hidden firmware nodes; their presence is not an error.
+In `proxy` and `ds4` modes, `real-node.state` and `virtual-node.state` are expected. They contain the
+metadata needed to recreate the hidden firmware nodes; their presence is not an error.
 
 ## Stop and restore stock behavior
 
@@ -210,7 +268,7 @@ The daemon destroys its generated devices, releases the physical controller, and
 nodes before exiting. If graceful shutdown exceeds ten seconds, the script force-stops the daemon and
 runs `recover.sh` using the metadata written before each node removal.
 
-Stopping is also the immediate rollback if a game behaves badly with either operating mode.
+Stopping is also the immediate rollback if a game behaves badly with any operating mode.
 
 ## Clean uninstall
 
@@ -242,16 +300,23 @@ Repeat it after the controls sleep and save the output as `probe-asleep.txt`. Th
 facility can also run the probe when additional permissions are required; this firmware does not
 provide a conventional `su` command to the ADB shell.
 
-Useful checks for Xbox proxy mode are:
+Useful checks by mode:
 
 ```sh
 adb shell getevent -lp
 adb shell dumpsys input
 ```
 
-The awake state should list `Microsoft X-Box 360 pad` with vendor `045e`, product `028e`, the stock
-`Vendor_045e_Product_028e.kl`, and Android controller number 1. The original `AIR X Controller` and
-firmware `Xbox Wireless Controller` should not be exposed under `/dev/input` at the same time.
+- In `xbox` mode, the awake state should list `Microsoft X-Box 360 pad` with vendor `045e`, product
+  `028e`, the stock `Vendor_045e_Product_028e.kl`, and Android controller number 1.
+- In `ds4` mode, it should list `Wireless Controller` with vendor `054c`, product `09cc`, plus the
+  Touchpad and Motion Sensors nodes. `getevent -il` should show the hidraw-backed device.
+- In both modes, the original `AIR X Controller` and firmware `Xbox Wireless Controller` should not
+  be exposed under `/dev/input` at the same time.
+
+If the official PS Remote Play app does not see the controller in `ds4` mode, first confirm the
+`Wireless Controller` node exists (`dumpsys input | grep 054c`). If it does, the bridge is working and
+the issue is app-side; this was verified on Remote Play v9.5.0.
 
 ## Safety and limitations
 
@@ -259,11 +324,16 @@ firmware `Xbox Wireless Controller` should not be exposed under `/dev/input` at 
   number 13.
 - Recovery metadata is written before every removal and can be consumed independently by
   `recover.sh` after a crash.
-- Closing the daemon automatically destroys its `uinput` devices; stop/recovery then restores the
-  original firmware nodes with their device numbers, permissions, ownership, and SELinux labels.
-- The Xbox proxy changes software-visible identity and input mapping only. It does not add rumble or
-  other output capabilities that the hardware path does not provide.
+- Closing the daemon automatically destroys its generated `uinput` / UHID devices; stop/recovery then
+  restores the original firmware nodes with their device numbers, permissions, ownership, and SELinux
+  labels.
+- The bridges change software-visible identity and input mapping only. They do not add capabilities
+  the hardware path does not provide. In particular, `ds4` mode ignores HID output reports, so game
+  rumble is not forwarded to the AIR X body vibrator (a separate hardware/API path).
+- Touchpad and motion sensors are not emulated: the AIR X has no such hardware. Basic Remote Play
+  operation does not depend on them.
 - Games that permanently cache a disconnected controller may need to be restarted after the physical
   controls sleep or wake.
-- The solution depends on root access to the physical event node, `/dev/uinput`, and `/dev/input`.
-  Firmware or SELinux-policy changes may require another probe and adjustment.
+- The solution depends on root access to the physical event node, `/dev/uinput`, and (for `ds4`)
+  `/dev/uhid` with a kernel that has `CONFIG_UHID` and `CONFIG_HID_SONY` enabled. Firmware or SELinux
+  policy changes may require another probe and adjustment.

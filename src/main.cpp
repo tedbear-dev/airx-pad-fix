@@ -26,6 +26,7 @@
 #include <utility>
 #include <vector>
 
+#include "ds4_bridge.h"
 #include "xbox_proxy.h"
 
 namespace {
@@ -94,6 +95,8 @@ struct Config {
     bool xboxProxy = false;
     std::string proxyName = "Microsoft X-Box 360 pad";
     bool preserveBackKey = true;
+    /* bridge mode: "xbox" (default), "ds4", or "classic" (node cycling only) */
+    std::string mode = "xbox";
 };
 
 bool parseBool(const std::string& value, bool fallback) {
@@ -105,6 +108,7 @@ bool parseBool(const std::string& value, bool fallback) {
 
 Config loadConfig(const std::string& path) {
     Config config;
+    bool modeExplicit = false;
     std::ifstream stream(path);
     std::string line;
     while (std::getline(stream, line)) {
@@ -125,10 +129,19 @@ Config loadConfig(const std::string& path) {
             else if (key == "proxy_name") config.proxyName = value;
             else if (key == "preserve_back_key") {
                 config.preserveBackKey = parseBool(value, config.preserveBackKey);
+            } else if (key == "mode") {
+                config.mode = lower(value);
+                modeExplicit = true;
             }
         } catch (const std::exception&) {
             logLine("WARN", "Ignoring invalid config entry: %s", line.c_str());
         }
+    }
+    /* Backward compatibility: config without "mode" keeps the old xbox_proxy behaviour. */
+    if (!modeExplicit) config.mode = config.xboxProxy ? "xbox" : "classic";
+    if (config.mode != "xbox" && config.mode != "ds4" && config.mode != "classic") {
+        logLine("WARN", "Unknown mode '%s'; falling back to 'xbox'", config.mode.c_str());
+        config.mode = "xbox";
     }
     return config;
 }
@@ -383,7 +396,7 @@ class ControllerSwitcher {
         const Device* real = findMatch(devices, config_.realName);
         const Device* virtualDevice = findMatch(devices, config_.virtualName);
 
-        if (::access(realRecovery_.c_str(), F_OK) == 0 && !proxy_.active()) {
+        if (::access(realRecovery_.c_str(), F_OK) == 0 && !proxy_.active() && !ds4_.created()) {
             if (!real) {
                 logLine("INFO", "Discarding stale real-controller recovery after hardware sleep");
                 ::unlink(realRecovery_.c_str());
@@ -404,6 +417,7 @@ class ControllerSwitcher {
 
     void cleanup() {
         proxy_.stop();
+        ds4_.stop();
         const std::vector<Device> devices = enumerateDevices();
         const Device* real = findMatch(devices, config_.realName);
         const Device* virtualDevice = findMatch(devices, config_.virtualName);
@@ -422,18 +436,31 @@ class ControllerSwitcher {
         writeTextAtomic(modeFile_, "stopped\n");
     }
 
-    int physicalFd() const { return proxy_.physicalFd(); }
+    int physicalFd() const {
+        if (config_.mode == "ds4") return ds4_.physicalFd();
+        return proxy_.physicalFd();
+    }
 
-    bool processPhysicalEvents() { return proxy_.processEvents(); }
+    int uhidFd() const { return config_.mode == "ds4" ? ds4_.uhidFd() : -1; }
+
+    bool processPhysicalEvents() {
+        if (config_.mode == "ds4") return ds4_.processEvents();
+        return proxy_.processEvents();
+    }
 
     void handlePhysicalInputLoss() {
-        logLine("INFO", "Stopping Xbox proxy after physical input loss");
+        logLine("INFO", "Stopping bridge after physical input loss");
         proxy_.stop();
+        ds4_.stop();
     }
 
   private:
     void activateReal(const Device& real, const Device* virtualDevice) {
-        if (config_.xboxProxy) {
+        if (config_.mode == "ds4") {
+            activateDs4(real, virtualDevice);
+            return;
+        }
+        if (config_.mode == "xbox" && config_.xboxProxy) {
             activateXboxProxy(real, virtualDevice);
             return;
         }
@@ -546,12 +573,70 @@ class ControllerSwitcher {
         logLine("INFO", "AIR X hardware is active through the Xbox 360 proxy");
     }
 
+    void restoreAfterDs4Failure(const Device& real, const Device* virtualDevice) {
+        ds4_.stop();
+        if (::access(virtualRecovery_.c_str(), F_OK) == 0 && virtualDevice) {
+            restoreRecoveryFile(virtualRecovery_, virtualDevice);
+            std::this_thread::sleep_for(std::chrono::milliseconds(config_.settleMs));
+        }
+        if (::access(realRecovery_.c_str(), F_OK) == 0) {
+            restoreRecoveryFile(realRecovery_, &real);
+        }
+        mode_ = "stopped";
+        writeTextAtomic(modeFile_, mode_ + "\n");
+    }
+
+    void activateDs4(const Device& real, const Device* virtualDevice) {
+        if (ds4_.created()) {
+            if (mode_ != "ds4") {
+                mode_ = "ds4";
+                writeTextAtomic(modeFile_, mode_ + "\n");
+            }
+            return;
+        }
+        if (::access(real.devnode.c_str(), F_OK) != 0) {
+            logLine("WARN", "Real controller node is unavailable for DS4 bridge");
+            return;
+        }
+        if (!ds4_.openPhysical(real.devnode)) return;
+
+        if (::access(virtualRecovery_.c_str(), F_OK) != 0 && virtualDevice &&
+            ::access(virtualDevice->devnode.c_str(), F_OK) == 0) {
+            NodeSnapshot ignored;
+            if (!hideNode(*virtualDevice, virtualRecovery_, &ignored)) {
+                ds4_.stop();
+                return;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(config_.settleMs));
+        }
+
+        if (::access(realRecovery_.c_str(), F_OK) != 0) {
+            NodeSnapshot ignored;
+            if (!hideNode(real, realRecovery_, &ignored)) {
+                restoreAfterDs4Failure(real, virtualDevice);
+                return;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(config_.settleMs));
+        }
+
+        if (!ds4_.createVirtualDevices("Wireless Controller", config_.preserveBackKey)) {
+            logLine("ERROR", "Could not create virtual DS4; restoring stock input nodes");
+            restoreAfterDs4Failure(real, virtualDevice);
+            return;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(config_.settleMs));
+        mode_ = "ds4";
+        writeTextAtomic(modeFile_, mode_ + "\n");
+        logLine("INFO", "AIR X hardware is active through the virtual DS4 bridge");
+    }
+
     Config config_;
     std::string virtualRecovery_;
     std::string realRecovery_;
     std::string modeFile_;
     std::string mode_;
     XboxProxy proxy_;
+    Ds4Bridge ds4_;
 };
 
 void signalHandler(int) { gRunning = false; }
@@ -596,10 +681,11 @@ int main(int argc, char** argv) {
     }
 
     while (gRunning) {
-        pollfd descriptors[2]{};
+        pollfd descriptors[3]{};
         nfds_t descriptorCount = 0;
         int inotifyIndex = -1;
         int physicalIndex = -1;
+        int uhidIndex = -1;
         if (inotifyFd >= 0) {
             inotifyIndex = static_cast<int>(descriptorCount);
             descriptors[descriptorCount++] = pollfd{inotifyFd, POLLIN, 0};
@@ -608,6 +694,11 @@ int main(int argc, char** argv) {
         if (physicalFd >= 0) {
             physicalIndex = static_cast<int>(descriptorCount);
             descriptors[descriptorCount++] = pollfd{physicalFd, POLLIN, 0};
+        }
+        const int uhidFd = switcher.uhidFd();
+        if (uhidFd >= 0) {
+            uhidIndex = static_cast<int>(descriptorCount);
+            descriptors[descriptorCount++] = pollfd{uhidFd, POLLIN, 0};
         }
 
         const int pollResult = ::poll(descriptors, descriptorCount, pollMs);
@@ -622,15 +713,22 @@ int main(int argc, char** argv) {
             while (::read(inotifyFd, events, sizeof(events)) > 0) {}
             shouldSynchronize = true;
         }
+
+        bool needProcess = false;
+        bool inputLost = false;
         if (physicalIndex >= 0) {
             const short events = descriptors[physicalIndex].revents;
-            if ((events & POLLIN) != 0 && !switcher.processPhysicalEvents()) {
-                switcher.handlePhysicalInputLoss();
-                shouldSynchronize = true;
-            } else if ((events & (POLLERR | POLLHUP | POLLNVAL)) != 0) {
-                switcher.handlePhysicalInputLoss();
-                shouldSynchronize = true;
-            }
+            if ((events & POLLIN) != 0) needProcess = true;
+            if ((events & (POLLERR | POLLHUP | POLLNVAL)) != 0) inputLost = true;
+        }
+        if (uhidIndex >= 0) {
+            const short events = descriptors[uhidIndex].revents;
+            if ((events & POLLIN) != 0) needProcess = true;
+            if ((events & (POLLERR | POLLHUP | POLLNVAL)) != 0) inputLost = true;
+        }
+        if (inputLost || (needProcess && !switcher.processPhysicalEvents())) {
+            switcher.handlePhysicalInputLoss();
+            shouldSynchronize = true;
         }
         if (shouldSynchronize) switcher.synchronize();
     }

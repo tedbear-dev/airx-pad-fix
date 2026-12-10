@@ -37,6 +37,7 @@ New-Item -ItemType Directory -Path $BuildDir -Force | Out-Null
     -static-libstdc++ "-Wl,--gc-sections" `
     (Join-Path $ProjectRoot "src/main.cpp") `
     (Join-Path $ProjectRoot "src/xbox_proxy.cpp") `
+    (Join-Path $ProjectRoot "src/ds4_bridge.cpp") `
     -o $Daemon
 if ($LASTEXITCODE -ne 0) {
     throw "Android C++ compilation failed with exit code $LASTEXITCODE"
